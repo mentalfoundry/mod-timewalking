@@ -25,7 +25,7 @@ Needs five core changes that are not in upstream AzerothCore. They are in commit
 1. **New hook `PlayerScript::OnPlayerGetLevelForTarget`**: lets a module choose the level a player counts as against a target.
 2. **`Player::getLevelForTarget` calls that hook.** This existing function feeds the level-difference formulas (spell hit and resist, aggro range, spell armor reduction); before, it always returned the player's real level.
 3. **Weapon and defense skill follow that level** (`Unit::GetWeaponSkillValue` / `GetDefenseSkillValue`): lowered by 5 per level of difference, since melee hit, dodge, parry and crit use skill rather than level.
-4. **World bosses use that level** (`Creature::getLevelForTarget`): a world boss is "player's level for this boss + 3" instead of "real level + 3".
+4. **World bosses follow that level too** (`Creature::getLevelForTarget`). Open-world raid bosses such as Azuregos or Lord Kazzak always count as 3 levels above whoever they fight. They used to add 3 to the player's *real* level, so a level 80 timewalking as 60 would face a level 83 boss; now they add 3 to the level the player is fighting as, giving a level 63 boss, the same gap a real level 60 has.
 5. **New hook `PlayerScript::OnPlayerApplyItemArmorBefore`**: lets a module change an equipped item's armor (there was no hook for armor).
 
 Without a module using the hooks, all five leave behaviour unchanged.
