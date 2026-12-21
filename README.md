@@ -20,7 +20,15 @@ Players opt out with `.timewalk off` and back in with `.timewalk on`; `.timewalk
 
 ## Requirements
 
-Needs two core hooks that are not in upstream AzerothCore: `PlayerScript::OnPlayerGetLevelForTarget` and `PlayerScript::OnPlayerApplyItemArmorBefore` (plus `Player::getLevelForTarget`, the skill adjustment in `Unit::GetWeaponSkillValue`/`GetDefenseSkillValue`, and the world boss level change). They are in the `Playerbot` branch of https://github.com/mentalfoundry/azerothcore-wotlk.
+Needs five core changes that are not in upstream AzerothCore. They are in commit `7637414df` on the `Playerbot` branch of https://github.com/mentalfoundry/azerothcore-wotlk:
+
+1. **New hook `PlayerScript::OnPlayerGetLevelForTarget`**: lets a module choose the level a player counts as against a target.
+2. **`Player::getLevelForTarget` calls that hook.** This existing function feeds the level-difference formulas (spell hit and resist, aggro range, spell armor reduction); before, it always returned the player's real level.
+3. **Weapon and defense skill follow that level** (`Unit::GetWeaponSkillValue` / `GetDefenseSkillValue`): lowered by 5 per level of difference, since melee hit, dodge, parry and crit use skill rather than level.
+4. **World bosses use that level** (`Creature::getLevelForTarget`): a world boss is "player's level for this boss + 3" instead of "real level + 3".
+5. **New hook `PlayerScript::OnPlayerApplyItemArmorBefore`**: lets a module change an equipped item's armor (there was no hook for armor).
+
+Without a module using the hooks, all five leave behaviour unchanged.
 
 `EnablePlayerSettings = 1` must be set in `worldserver.conf` (stores the opt-out).
 
