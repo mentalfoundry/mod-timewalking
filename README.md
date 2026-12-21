@@ -20,7 +20,11 @@ Players opt out with `.timewalk off` and back in with `.timewalk on`; `.timewalk
 
 ## Requirements
 
-Needs five core changes that are not in upstream AzerothCore. They are in commit `7637414df` on the `Playerbot` branch of https://github.com/mentalfoundry/azerothcore-wotlk:
+Needs five core changes that are not in upstream AzerothCore. They are in commit `7637414df` on the **`dazerothcore`** branch of https://github.com/mentalfoundry/azerothcore-wotlk.
+
+About that branch: DazerothCore's server core is not plain AzerothCore. It is AzerothCore (`azerothcore/azerothcore-wotlk`, branch `master`), plus the core changes the Playerbots module needs (`mod-playerbots/azerothcore-wotlk`, branch `Playerbot`), plus our own changes. `dazerothcore` is that last layer: the Playerbots branch with our commits on top. The fork's README explains the layout and how upstream updates are taken in. The five changes themselves are small and self-contained, so they could also be applied to plain AzerothCore.
+
+The changes:
 
 1. **New hook `PlayerScript::OnPlayerGetLevelForTarget`**: lets a module choose the level a player counts as against a target.
 2. **`Player::getLevelForTarget` calls that hook.** This existing function feeds the level-difference formulas (spell hit and resist, aggro range, spell armor reduction); before, it always returned the player's real level.
