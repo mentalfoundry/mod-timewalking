@@ -58,6 +58,25 @@ Timewalking.ItemLevelCompression = 0.04
 
 Timewalking.ScaleItemSpells = 1
 
+#    Timewalking.ScaleSpellRanks
+#        Description: Scale damage, healing and absorb shields of class spells by rank. A spell rank
+#                     learned above the region's level is brought down to the highest rank of the same
+#                     spell available at that level: (capped rank base + bonus) / (real rank base + bonus),
+#                     where bonus is the caster's spell power / attack power contribution. Spells with
+#                     no rank at or below the region's level use Timewalking.SpellLevelFallback.
+#        Default:     1
+
+Timewalking.ScaleSpellRanks = 1
+
+#    Timewalking.SpellLevelFallback
+#        Description: For spells first learned above the region's level (e.g. Frostfire Bolt at 75).
+#                     0   = estimate their base value at the region's level from how much ranked class
+#                           spells grow per level (measured from the spell data at startup)
+#                     > 0 = multiply their base value by this fixed factor instead (e.g. 0.6)
+#        Default:     0
+
+Timewalking.SpellLevelFallback = 0
+
 #    Timewalking.HealthCompensation
 #        Description: Raise damage taken from creatures so the player's level-80 base health (which
 #                     gear scaling cannot reach) counts as the cap level's base health.

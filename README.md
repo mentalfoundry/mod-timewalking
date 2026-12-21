@@ -13,6 +13,7 @@ While scaled:
 - Level-difference combat rules (hit, crit, dodge, parry, resist, aggro range, world boss level) treat the player as the cap level against creatures.
 - Item stats, armor, weapon damage, gems and enchants above the baseline item level are compressed towards it using the game's item stat budget (`RandPropPoints.dbc`); combat ratings convert as at the cap level.
 - Buffs and damage/healing procs from items (trinkets, enchant procs) are scaled like the item.
+- Class spell ranks learned above the region's level (damage, healing, damage/healing over time, absorb shields) are brought down to the highest rank of the same spell available at that level. Only the spell's base value is reduced: `(capped rank base + caster bonus) / (real rank base + caster bonus)`. Spells first learned above the region's level use a per-level growth rate measured from the spell data at startup (or a fixed factor, see config).
 - Damage taken from creatures is raised to offset the real level's higher base health.
 - The "Battling Through Time" debuff (spell 4368) is shown.
 

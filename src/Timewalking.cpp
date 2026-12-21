@@ -71,6 +71,8 @@ namespace
         uint32 outlandItemLevel = 164;
         float compression = 0.04f;
         bool scaleItemSpells = true;
+        bool scaleSpellRanks = true;
+        float spellLevelFallback = 0.0f; // 0 = measured growth curve
         bool healthCompensation = true;
         float damageDone = 1.0f;
         float damageTaken = 1.0f;
@@ -401,6 +403,267 @@ namespace
         LOG_INFO("module", "mod-timewalking: {} item spells registered for scaling.", sItemSpellLevels.size());
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Spell rank scaling: a class spell rank learned above the region's level is brought down to the
+    // highest rank of the same spell available at that level.
+
+    enum class RankEffectKind : uint8
+    {
+        Direct,   // direct damage / heal / leech
+        Periodic, // damage or heal over time
+        Absorb    // absorb shield
+    };
+
+    bool EffectMatches(SpellEffectInfo const& effect, RankEffectKind kind)
+    {
+        switch (kind)
+        {
+            case RankEffectKind::Direct:
+                return effect.Effect == SPELL_EFFECT_SCHOOL_DAMAGE || effect.Effect == SPELL_EFFECT_HEAL || effect.Effect == SPELL_EFFECT_HEALTH_LEECH;
+            case RankEffectKind::Periodic:
+                return effect.Effect == SPELL_EFFECT_APPLY_AURA &&
+                    (effect.ApplyAuraName == SPELL_AURA_PERIODIC_DAMAGE || effect.ApplyAuraName == SPELL_AURA_PERIODIC_HEAL || effect.ApplyAuraName == SPELL_AURA_PERIODIC_LEECH);
+            case RankEffectKind::Absorb:
+                return effect.Effect == SPELL_EFFECT_APPLY_AURA && effect.ApplyAuraName == SPELL_AURA_SCHOOL_ABSORB;
+        }
+        return false;
+    }
+
+    bool IsRankScaledEffect(SpellEffectInfo const& effect)
+    {
+        return EffectMatches(effect, RankEffectKind::Direct) || EffectMatches(effect, RankEffectKind::Periodic) || EffectMatches(effect, RankEffectKind::Absorb);
+    }
+
+    // Average base value of an effect: BasePoints + 1..DieSides
+    float EffectBase(SpellEffectInfo const& effect)
+    {
+        return float(effect.BasePoints) + (effect.DieSides > 0 ? float(effect.DieSides + 1) / 2.0f : 0.0f);
+    }
+
+    struct SpellRankData
+    {
+        float realBase[MAX_SPELL_EFFECTS] = {};
+        float capBase[2][MAX_SPELL_EFFECTS] = {}; // [0] = Azeroth level, [1] = Outland level
+    };
+
+    std::unordered_map<uint32, SpellRankData> sSpellRankData;
+    float sSpellGrowthPerLevel = 0.0f;  // median log growth of base values per level between ranks
+
+    bool IsClassSpell(SpellInfo const* spellInfo)
+    {
+        return spellInfo && spellInfo->SpellFamilyName != SPELLFAMILY_GENERIC;
+    }
+
+    // How fast ranked class spells grow per level, measured from consecutive ranks (levels 20+)
+    void MeasureSpellGrowth()
+    {
+        std::vector<float> rates;
+        for (uint32 id = 0; id < sSpellMgr->GetSpellInfoStoreSize(); ++id)
+        {
+            SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(id);
+            if (!IsClassSpell(spellInfo) || !spellInfo->IsRanked())
+                continue;
+
+            SpellInfo const* prev = spellInfo->GetPrevRankSpell();
+            if (!prev || prev->SpellLevel < 20 || spellInfo->SpellLevel <= prev->SpellLevel)
+                continue;
+
+            for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+            {
+                SpellEffectInfo const& effect = spellInfo->Effects[i];
+                if (!IsRankScaledEffect(effect) || effect.Effect != prev->Effects[i].Effect)
+                    continue;
+
+                float const low = EffectBase(prev->Effects[i]);
+                float const high = EffectBase(effect);
+                if (low > 0.0f && high > low)
+                {
+                    rates.push_back(std::log(high / low) / float(spellInfo->SpellLevel - prev->SpellLevel));
+                    break;
+                }
+            }
+        }
+
+        if (rates.empty())
+        {
+            sSpellGrowthPerLevel = 0.0f;
+            return;
+        }
+
+        std::nth_element(rates.begin(), rates.begin() + rates.size() / 2, rates.end());
+        sSpellGrowthPerLevel = rates[rates.size() / 2];
+    }
+
+    float LevelFallbackFactor(uint32 levelsAbove)
+    {
+        if (sTimewalkConfig.spellLevelFallback > 0.0f)
+            return std::min(1.0f, sTimewalkConfig.spellLevelFallback);
+        return std::exp(-sSpellGrowthPerLevel * float(levelsAbove));
+    }
+
+    void BuildSpellRankData()
+    {
+        sSpellRankData.clear();
+        MeasureSpellGrowth();
+
+        uint8 const caps[2] = { sTimewalkConfig.azerothLevel, sTimewalkConfig.outlandLevel };
+
+        for (uint32 id = 0; id < sSpellMgr->GetSpellInfoStoreSize(); ++id)
+        {
+            SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(id);
+            if (!IsClassSpell(spellInfo))
+                continue;
+
+            SpellRankData data;
+            bool reduced = false;
+
+            for (uint8 c = 0; c < 2; ++c)
+            {
+                // Highest rank of this spell learnable at the cap level (nullptr: none)
+                SpellInfo const* capRank = spellInfo;
+                while (capRank && capRank->SpellLevel > caps[c])
+                    capRank = capRank->GetPrevRankSpell();
+
+                for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+                {
+                    SpellEffectInfo const& effect = spellInfo->Effects[i];
+                    if (!IsRankScaledEffect(effect))
+                        continue;
+
+                    float const real = EffectBase(effect);
+                    float capped = real;
+                    if (real > 0.0f && spellInfo->SpellLevel > caps[c])
+                    {
+                        if (capRank)
+                            capped = capRank->Effects[i].Effect == effect.Effect ? EffectBase(capRank->Effects[i]) : real;
+                        else
+                            capped = real * LevelFallbackFactor(spellInfo->SpellLevel - caps[c]);
+                    }
+
+                    data.realBase[i] = real;
+                    data.capBase[c][i] = std::max(0.0f, capped);
+                    if (capped < real)
+                        reduced = true;
+                }
+            }
+
+            if (reduced)
+                sSpellRankData.emplace(id, data);
+        }
+
+        LOG_INFO("module", "mod-timewalking: {} class spell ranks registered for scaling (spells grow ~{:.1f}% per level).",
+            sSpellRankData.size(), (std::exp(sSpellGrowthPerLevel) - 1.0f) * 100.0f);
+    }
+
+    bool IsHealingKind(SpellInfo const* spellInfo, RankEffectKind kind)
+    {
+        if (kind == RankEffectKind::Absorb)
+            return true;
+
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            SpellEffectInfo const& effect = spellInfo->Effects[i];
+            if (!EffectMatches(effect, kind))
+                continue;
+            return effect.Effect == SPELL_EFFECT_HEAL || effect.ApplyAuraName == SPELL_AURA_PERIODIC_HEAL;
+        }
+        return false;
+    }
+
+    // Estimate of what the caster's spell power / attack power adds to one hit or tick
+    float CasterBonusEstimate(Player* player, SpellInfo const* spellInfo, RankEffectKind kind)
+    {
+        bool const periodic = kind == RankEffectKind::Periodic;
+        bool const healing = IsHealingKind(spellInfo, kind);
+        SpellSchoolMask const schoolMask = spellInfo->GetSchoolMask();
+
+        float const power = float(healing ? player->SpellBaseHealingBonusDone(schoolMask) : player->SpellBaseDamageBonusDone(schoolMask));
+
+        float coefficient = -1.0f;
+        float apCoefficient = -1.0f;
+        if (SpellBonusEntry const* bonus = sSpellMgr->GetSpellBonusData(spellInfo->Id))
+        {
+            coefficient = periodic ? bonus->dot_damage : bonus->direct_damage;
+            apCoefficient = periodic ? bonus->ap_dot_bonus : bonus->ap_bonus;
+        }
+
+        if (coefficient < 0.0f)
+            coefficient = player->CalculateDefaultCoefficient(spellInfo, periodic ? DOT : (healing ? HEAL : SPELL_DIRECT_DAMAGE));
+
+        float estimate = std::max(0.0f, power * coefficient);
+        if (apCoefficient > 0.0f)
+            estimate += apCoefficient * player->GetTotalAttackPowerValue(spellInfo->DmgClass == SPELL_DAMAGE_CLASS_RANGED ? RANGED_ATTACK : BASE_ATTACK);
+
+        return estimate;
+    }
+
+    // (capped rank base + bonus) / (real rank base + bonus): shrinks only the base value; talents and
+    // crits multiply both parts equally, so they cancel out of the ratio.
+    float SpellRankFactor(Player* player, TimewalkInfo const* info, SpellInfo const* spellInfo, RankEffectKind kind)
+    {
+        if (!sTimewalkConfig.scaleSpellRanks || !info || !spellInfo)
+            return 1.0f;
+
+        auto itr = sSpellRankData.find(spellInfo->Id);
+        if (itr == sSpellRankData.end())
+            return 1.0f;
+
+        uint8 const capIndex = info->region == REGION_AZEROTH ? 0 : 1;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            if (!EffectMatches(spellInfo->Effects[i], kind))
+                continue;
+
+            float const real = itr->second.realBase[i];
+            float const capped = itr->second.capBase[capIndex][i];
+            if (real <= 0.0f || capped >= real)
+                return 1.0f;
+
+            float const bonus = CasterBonusEstimate(player, spellInfo, kind);
+            return std::clamp((capped + bonus) / (real + bonus), 0.0f, 1.0f);
+        }
+
+        return 1.0f;
+    }
+
+    RankEffectKind HealKind(SpellInfo const* spellInfo)
+    {
+        if (spellInfo)
+            for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+                if (spellInfo->Effects[i].Effect == SPELL_EFFECT_HEAL)
+                    return RankEffectKind::Direct;
+        return RankEffectKind::Periodic;
+    }
+
+    // Absorb shields cast by a scaled player (e.g. Power Word: Shield). Computed from the unscaled
+    // amount, so re-applying never compounds.
+    void ScaleAbsorbByRank(Aura* aura)
+    {
+        if (!sTimewalkConfig.scaleSpellRanks || !sSpellRankData.count(aura->GetId()))
+            return;
+
+        Unit* caster = aura->GetCaster();
+        Player* player = caster ? caster->ToPlayer() : nullptr;
+        TimewalkInfo const* info = player ? GetActiveInfo(player) : nullptr;
+        if (!info)
+            return;
+
+        float const factor = SpellRankFactor(player, info, aura->GetSpellInfo(), RankEffectKind::Absorb);
+        if (factor >= 1.0f)
+            return;
+
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            AuraEffect* effect = aura->GetEffect(i);
+            if (!effect || effect->GetAuraType() != SPELL_AURA_SCHOOL_ABSORB)
+                continue;
+
+            int32 const wanted = int32(std::lround(double(effect->CalculateAmount(caster)) * factor));
+            if (wanted != effect->GetAmount())
+                effect->ChangeAmount(wanted);
+        }
+    }
+
     void UpdateDebuff(Player* player, bool active)
     {
         uint32 const spellId = sTimewalkConfig.debuffSpellId;
@@ -482,7 +745,7 @@ namespace
         return (owner && GetActiveInfo(owner)) ? owner : nullptr;
     }
 
-    float DamageFactor(Unit const* victim, Unit const* attacker, SpellInfo const* spellInfo)
+    float DamageFactor(Unit const* victim, Unit* attacker, SpellInfo const* spellInfo, RankEffectKind kind)
     {
         if (!sTimewalkConfig.enable || !victim || !attacker)
             return 1.0f;
@@ -491,10 +754,11 @@ namespace
 
         if (IsHostileCreature(victim))
         {
-            if (Player const* player = attacker->ToPlayer())
+            if (Player* player = attacker->ToPlayer())
             {
                 if (TimewalkInfo const* info = GetActiveInfo(player))
-                    factor *= sTimewalkConfig.damageDone * ItemSpellRatio(player, info, spellInfo);
+                    factor *= sTimewalkConfig.damageDone * ItemSpellRatio(player, info, spellInfo)
+                        * SpellRankFactor(player, info, spellInfo, kind);
             }
             else if (ScaledOwner(attacker))
                 factor *= sTimewalkConfig.petDamageDone;
@@ -544,6 +808,8 @@ namespace
         c.outlandItemLevel   = sConfigMgr->GetOption<uint32>("Timewalking.Outland.ItemLevel", 164);
         c.compression        = std::clamp(sConfigMgr->GetOption<float>("Timewalking.ItemLevelCompression", 0.04f), 0.0f, 1.0f);
         c.scaleItemSpells    = sConfigMgr->GetOption<bool>("Timewalking.ScaleItemSpells", true);
+        c.scaleSpellRanks    = sConfigMgr->GetOption<bool>("Timewalking.ScaleSpellRanks", true);
+        c.spellLevelFallback = std::max(0.0f, sConfigMgr->GetOption<float>("Timewalking.SpellLevelFallback", 0.0f));
         c.healthCompensation = sConfigMgr->GetOption<bool>("Timewalking.HealthCompensation", true);
         c.damageDone         = sConfigMgr->GetOption<float>("Timewalking.DamageDone", 1.0f);
         c.damageTaken        = sConfigMgr->GetOption<float>("Timewalking.DamageTaken", 1.0f);
@@ -645,13 +911,13 @@ public:
 
     void ModifyMeleeDamage(Unit* target, Unit* attacker, uint32& damage) override
     {
-        damage = ScaleAmount(damage, DamageFactor(target, attacker, nullptr));
+        damage = ScaleAmount(damage, DamageFactor(target, attacker, nullptr, RankEffectKind::Direct));
     }
 
     void ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* spellInfo) override
     {
         if (damage > 0)
-            damage = int32(ScaleAmount(uint32(damage), DamageFactor(target, attacker, spellInfo)));
+            damage = int32(ScaleAmount(uint32(damage), DamageFactor(target, attacker, spellInfo, RankEffectKind::Direct)));
     }
 
     void ModifyPeriodicDamageAurasTick(Unit* target, Unit* attacker, uint32& damage, SpellInfo const* spellInfo) override
@@ -660,7 +926,7 @@ public:
         if (IsPeriodicHeal(spellInfo))
             return;
 
-        damage = ScaleAmount(damage, DamageFactor(target, attacker, spellInfo));
+        damage = ScaleAmount(damage, DamageFactor(target, attacker, spellInfo, RankEffectKind::Periodic));
     }
 
     void ModifyHealReceived(Unit* /*target*/, Unit* healer, uint32& heal, SpellInfo const* spellInfo) override
@@ -668,21 +934,28 @@ public:
         if (!sTimewalkConfig.enable || !healer)
             return;
 
-        Player const* player = healer->ToPlayer();
+        Player* player = healer->ToPlayer();
         if (!player)
             return;
 
         if (TimewalkInfo const* info = GetActiveInfo(player))
-            heal = ScaleAmount(heal, sTimewalkConfig.healingDone * ItemSpellRatio(player, info, spellInfo));
+            heal = ScaleAmount(heal, sTimewalkConfig.healingDone * ItemSpellRatio(player, info, spellInfo)
+                * SpellRankFactor(player, info, spellInfo, HealKind(spellInfo)));
     }
 
     void OnAuraApply(Unit* unit, Aura* aura) override
     {
-        if (!aura || !aura->GetCastItemGUID())
+        if (!aura)
             return;
 
-        if (Player* player = unit->ToPlayer())
-            ScaleItemAura(player, aura);
+        if (aura->GetCastItemGUID())
+        {
+            if (Player* player = unit->ToPlayer())
+                ScaleItemAura(player, aura);
+            return;
+        }
+
+        ScaleAbsorbByRank(aura);
     }
 };
 
@@ -696,7 +969,11 @@ public:
     }) { }
 
     void OnAfterConfigLoad(bool /*reload*/) override { LoadTimewalkConfig(); }
-    void OnStartup() override { BuildItemSpellLevels(); }
+    void OnStartup() override
+    {
+        BuildItemSpellLevels();
+        BuildSpellRankData();
+    }
 };
 
 class TimewalkingCommandScript : public CommandScript
